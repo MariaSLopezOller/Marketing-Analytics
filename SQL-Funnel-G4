@@ -1,49 +1,68 @@
 # E-commerce Funnel Analysis using GA4 data in BigQuery
 
--- This query analyzes user progression through a typical e-commerce funnel:
+This query analyzes user progression through a typical e-commerce funnel, per session and in strict order:
 
--- View Item > Add to Cart > Begin Checkout > Purchase
+View Item > Add to Cart > Begin Checkout > Purchase
 
-```
-WITH funnel_stages AS (
+```sql
+-- E-commerce funnel analysis using GA4 data in BigQuery
+-- Session level, strict order: view_item > add_to_cart > begin_checkout > purchase
+WITH events AS (
   SELECT
     user_pseudo_id,
-    event_timestamp,
-    CASE
-      WHEN event_name = 'view_item' THEN 1
-      WHEN event_name = 'add_to_cart' THEN 2
-      WHEN event_name = 'begin_checkout' THEN 3
-      WHEN event_name = 'purchase' THEN 4
-    END AS stage
+    (SELECT value.int_value FROM UNNEST(event_params) WHERE key = 'ga_session_id') AS session_id,
+    PARSE_DATE('%Y%m%d', event_date) AS day,
+    event_name,
+    event_timestamp
   FROM
     `your_project_id.your_dataset_id.events_*`
   WHERE
-    _TABLE_SUFFIX BETWEEN '20240101' AND '20240131'
+    _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
     AND event_name IN ('view_item', 'add_to_cart', 'begin_checkout', 'purchase')
 ),
 
-user_journey AS (
+sessions AS (
+  -- one row per session, with the time of the first event of each step
   SELECT
     user_pseudo_id,
-    MAX(CASE WHEN stage = 1 THEN 1 ELSE 0 END) AS reached_view_item,
-    MAX(CASE WHEN stage = 2 THEN 1 ELSE 0 END) AS reached_add_to_cart,
-    MAX(CASE WHEN stage = 3 THEN 1 ELSE 0 END) AS reached_begin_checkout,
-    MAX(CASE WHEN stage = 4 THEN 1 ELSE 0 END) AS reached_purchase
-  FROM
-    funnel_stages
-  GROUP BY
-    user_pseudo_id
+    session_id,
+    MIN(day) AS day,
+    MIN(IF(event_name = 'view_item',      event_timestamp, NULL)) AS t_view,
+    MIN(IF(event_name = 'add_to_cart',    event_timestamp, NULL)) AS t_cart,
+    MIN(IF(event_name = 'begin_checkout', event_timestamp, NULL)) AS t_checkout,
+    MIN(IF(event_name = 'purchase',       event_timestamp, NULL)) AS t_purchase
+  FROM events
+  WHERE session_id IS NOT NULL
+  GROUP BY user_pseudo_id, session_id
+),
+
+funnel AS (
+  -- a step counts only if the previous one happened before it
+  SELECT
+    day,
+    t_view IS NOT NULL AS viewed,
+    IFNULL(t_cart >= t_view, FALSE) AS carted,
+    IFNULL(t_cart >= t_view AND t_checkout >= t_cart, FALSE) AS checked_out,
+    IFNULL(t_cart >= t_view AND t_checkout >= t_cart AND t_purchase >= t_checkout, FALSE) AS purchased
+  FROM sessions
 )
 
 SELECT
-  COUNT(DISTINCT user_pseudo_id) AS total_users,
-  SUM(reached_view_item) AS view_item_count,
-  SUM(reached_add_to_cart) AS add_to_cart_count,
-  SUM(reached_begin_checkout) AS begin_checkout_count,
-  SUM(reached_purchase) AS purchase_count,
-  ROUND(SUM(reached_add_to_cart) / SUM(reached_view_item) * 100, 2) AS view_to_cart_rate,
-  ROUND(SUM(reached_begin_checkout) / SUM(reached_add_to_cart) * 100, 2) AS cart_to_checkout_rate,
-  ROUND(SUM(reached_purchase) / SUM(reached_begin_checkout) * 100, 2) AS checkout_to_purchase_rate,
-  ROUND(SUM(reached_purchase) / SUM(reached_view_item) * 100, 2) AS overall_conversion_rate
-FROM
-  user_journey
+  day,
+  COUNTIF(viewed)      AS sessions_view_item,
+  COUNTIF(carted)      AS sessions_add_to_cart,
+  COUNTIF(checked_out) AS sessions_begin_checkout,
+  COUNTIF(purchased)   AS sessions_purchase,
+  ROUND(SAFE_DIVIDE(COUNTIF(carted),      COUNTIF(viewed))      * 100, 2) AS view_to_cart_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(checked_out), COUNTIF(carted))      * 100, 2) AS cart_to_checkout_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(checked_out)) * 100, 2) AS checkout_to_purchase_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(viewed))      * 100, 2) AS overall_pct
+FROM funnel
+GROUP BY day
+ORDER BY day
+```
+
+Notes:
+- Replace `your_project_id` and `your_dataset_id` with your own project and dataset.
+- A step only counts if the previous step happened earlier in the same session.
+- Sessions without `ga_session_id` are excluded.

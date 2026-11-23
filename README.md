@@ -10,49 +10,77 @@ This repository contains SQL queries and Python code for analyzing and visualizi
 3. [Additional E-commerce Metrics](#additional-e-commerce-metrics)
    - [Conversion Rate](#conversion-rate)
    - [Average Order Value (AOV)](#average-order-value-aov)
-   - [Customer Lifetime Value (CLV)](#customer-lifetime-value-clv)
+   - [Customer Revenue and Lifespan](#customer-revenue-and-lifespan-historical)
    - [Cart Abandonment Rate](#cart-abandonment-rate)
    - [Return on Ad Spend (ROAS)](#return-on-ad-spend-roas)
 
 ## E-commerce Funnel Analysis
 
-The following SQL query creates an e-commerce funnel using GA4 data in BigQuery:
+The following SQL query creates a daily e-commerce funnel from the GA4 export in BigQuery. It works at session level (`ga_session_id`) and is strict: a step only counts if the previous step happened earlier in the same session.
 
 ```sql
--- E-commerce Funnel Analysis using GA4 data in BigQuery
-WITH funnel_stages AS (
+-- E-commerce funnel analysis using GA4 data in BigQuery
+-- Session level, strict order: view_item > add_to_cart > begin_checkout > purchase
+WITH events AS (
   SELECT
     user_pseudo_id,
-    DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
-    MAX(CASE WHEN event_name = 'page_view' AND page_location LIKE '%/product%' THEN 1 ELSE 0 END) AS product_view,
-    MAX(CASE WHEN event_name = 'add_to_cart' THEN 1 ELSE 0 END) AS add_to_cart,
-    MAX(CASE WHEN event_name = 'begin_checkout' THEN 1 ELSE 0 END) AS begin_checkout,
-    MAX(CASE WHEN event_name = 'purchase' THEN 1 ELSE 0 END) AS purchase
+    (SELECT value.int_value FROM UNNEST(event_params) WHERE key = 'ga_session_id') AS session_id,
+    PARSE_DATE('%Y%m%d', event_date) AS day,
+    event_name,
+    event_timestamp
   FROM
     `your_project_id.your_dataset_id.events_*`
   WHERE
     _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
-  GROUP BY
+    AND event_name IN ('view_item', 'add_to_cart', 'begin_checkout', 'purchase')
+),
+
+sessions AS (
+  -- one row per session, with the time of the first event of each step
+  SELECT
     user_pseudo_id,
-    event_date
+    session_id,
+    MIN(day) AS day,
+    MIN(IF(event_name = 'view_item',      event_timestamp, NULL)) AS t_view,
+    MIN(IF(event_name = 'add_to_cart',    event_timestamp, NULL)) AS t_cart,
+    MIN(IF(event_name = 'begin_checkout', event_timestamp, NULL)) AS t_checkout,
+    MIN(IF(event_name = 'purchase',       event_timestamp, NULL)) AS t_purchase
+  FROM events
+  WHERE session_id IS NOT NULL
+  GROUP BY user_pseudo_id, session_id
+),
+
+funnel AS (
+  -- a step counts only if the previous one happened before it
+  SELECT
+    day,
+    t_view IS NOT NULL AS viewed,
+    IFNULL(t_cart >= t_view, FALSE) AS carted,
+    IFNULL(t_cart >= t_view AND t_checkout >= t_cart, FALSE) AS checked_out,
+    IFNULL(t_cart >= t_view AND t_checkout >= t_cart AND t_purchase >= t_checkout, FALSE) AS purchased
+  FROM sessions
 )
 
 SELECT
-  event_date,
-  COUNT(DISTINCT user_pseudo_id) AS total_users,
-  SUM(product_view) AS product_views,
-  SUM(add_to_cart) AS add_to_carts,
-  SUM(begin_checkout) AS begin_checkouts,
-  SUM(purchase) AS purchases
-FROM
-  funnel_stages
-GROUP BY
-  event_date
-ORDER BY
-  event_date
+  day,
+  COUNTIF(viewed)      AS sessions_view_item,
+  COUNTIF(carted)      AS sessions_add_to_cart,
+  COUNTIF(checked_out) AS sessions_begin_checkout,
+  COUNTIF(purchased)   AS sessions_purchase,
+  ROUND(SAFE_DIVIDE(COUNTIF(carted),      COUNTIF(viewed))      * 100, 2) AS view_to_cart_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(checked_out), COUNTIF(carted))      * 100, 2) AS cart_to_checkout_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(checked_out)) * 100, 2) AS checkout_to_purchase_pct,
+  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(viewed))      * 100, 2) AS overall_pct
+FROM funnel
+GROUP BY day
+ORDER BY day
 ```
 
-This query analyzes the main stages of the e-commerce funnel: product view, add to cart, begin checkout, and purchase. It provides daily aggregates for each stage.
+Notes:
+- `page_location` is not a column of the GA4 export (it lives in `event_params`), so the product view uses the standard `view_item` event.
+- `event_date` is already a `STRING` column in the export (`YYYYMMDD`), so the date alias is called `day` to avoid a name clash.
+- Sessions without `ga_session_id` (for example some sessions without analytics consent) are excluded.
+- A purchase made in a later session than the product view does not count here; that would need a multi-session funnel by user.
 
 ## Funnel Visualization
 
@@ -92,49 +120,62 @@ To use this script:
 
 ## E-commerce Metrics
 
+All queries use the same placeholders (`your_project_id`, `your_dataset_id`) and the same date range as above.
+
 ### Conversion Rate
+
+Share of users with at least one purchase, per day.
 
 ```sql
 SELECT
-  DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
-  COUNT(DISTINCT CASE WHEN event_name = 'purchase' THEN user_pseudo_id END) / 
-    COUNT(DISTINCT user_pseudo_id) AS conversion_rate
+  PARSE_DATE('%Y%m%d', event_date) AS day,
+  SAFE_DIVIDE(
+    COUNT(DISTINCT IF(event_name = 'purchase', user_pseudo_id, NULL)),
+    COUNT(DISTINCT user_pseudo_id)
+  ) AS user_conversion_rate
 FROM
   `your_project_id.your_dataset_id.events_*`
 WHERE
   _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
 GROUP BY
-  event_date
+  day
 ORDER BY
-  event_date
+  day
 ```
 
 ### Average Order Value (AOV)
 
+Revenue divided by distinct transactions. If your implementation can fire the same `purchase` event twice (same `transaction_id`), deduplicate the events first, because the revenue would be summed twice.
+
 ```sql
 SELECT
-  DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
-  SUM(ecommerce.purchase_revenue) / COUNT(DISTINCT ecommerce.transaction_id) AS aov
+  PARSE_DATE('%Y%m%d', event_date) AS day,
+  SAFE_DIVIDE(
+    SUM(ecommerce.purchase_revenue),
+    COUNT(DISTINCT ecommerce.transaction_id)
+  ) AS aov
 FROM
   `your_project_id.your_dataset_id.events_*`
 WHERE
   _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
   AND event_name = 'purchase'
 GROUP BY
-  event_date
+  day
 ORDER BY
-  event_date
+  day
 ```
 
-### Customer Lifetime Value (CLV)
+### Customer Revenue and Lifespan (historical)
+
+Revenue per purchasing user and the time between their first and last purchase in the period.
 
 ```sql
 WITH customer_purchases AS (
   SELECT
     user_pseudo_id,
     SUM(ecommerce.purchase_revenue) AS total_revenue,
-    MIN(DATE(TIMESTAMP_MICROS(event_timestamp))) AS first_purchase_date,
-    MAX(DATE(TIMESTAMP_MICROS(event_timestamp))) AS last_purchase_date
+    MIN(PARSE_DATE('%Y%m%d', event_date)) AS first_purchase_date,
+    MAX(PARSE_DATE('%Y%m%d', event_date)) AS last_purchase_date
   FROM
     `your_project_id.your_dataset_id.events_*`
   WHERE
@@ -145,64 +186,60 @@ WITH customer_purchases AS (
 )
 
 SELECT
-  AVG(total_revenue) AS avg_clv,
-  AVG(DATE_DIFF(last_purchase_date, first_purchase_date, DAY)) AS avg_customer_lifespan
+  COUNT(*) AS purchasing_users,
+  AVG(total_revenue) AS avg_revenue_per_customer,
+  AVG(DATE_DIFF(last_purchase_date, first_purchase_date, DAY)) AS avg_days_between_first_and_last_purchase
 FROM
   customer_purchases
 ```
 
 ### Cart Abandonment Rate
 
+Sessions with an `add_to_cart` that did not end in a `purchase`, per day. The purchase has to happen in the same session, after the add to cart.
+
 ```sql
-WITH cart_actions AS (
+WITH sessions AS (
   SELECT
     user_pseudo_id,
-    DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
-    MAX(CASE WHEN event_name = 'add_to_cart' THEN 1 ELSE 0 END) AS added_to_cart,
-    MAX(CASE WHEN event_name = 'purchase' THEN 1 ELSE 0 END) AS purchased
+    (SELECT value.int_value FROM UNNEST(event_params) WHERE key = 'ga_session_id') AS session_id,
+    MIN(PARSE_DATE('%Y%m%d', event_date)) AS day,
+    MIN(IF(event_name = 'add_to_cart', event_timestamp, NULL)) AS t_cart,
+    MIN(IF(event_name = 'purchase',    event_timestamp, NULL)) AS t_purchase
   FROM
     `your_project_id.your_dataset_id.events_*`
   WHERE
     _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
+    AND event_name IN ('add_to_cart', 'purchase')
   GROUP BY
-    user_pseudo_id,
-    event_date
+    user_pseudo_id, session_id
+  HAVING
+    session_id IS NOT NULL
+    AND t_cart IS NOT NULL
 )
 
 SELECT
-  event_date,
-  1 - (SUM(purchased) / SUM(added_to_cart)) AS cart_abandonment_rate
+  day,
+  COUNT(*) AS sessions_with_cart,
+  COUNTIF(IFNULL(t_purchase >= t_cart, FALSE)) AS sessions_with_purchase,
+  ROUND(SAFE_DIVIDE(COUNTIF(NOT IFNULL(t_purchase >= t_cart, FALSE)), COUNT(*)) * 100, 2) AS cart_abandonment_pct
 FROM
-  cart_actions
-WHERE
-  added_to_cart = 1
+  sessions
 GROUP BY
-  event_date
+  day
 ORDER BY
-  event_date
+  day
 ```
 
 ### Return on Ad Spend (ROAS)
 
-```sql
-WITH ad_costs AS (
-  SELECT
-    DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
-    SUM(CAST(event_params.value.string_value AS FLOAT64)) AS total_cost
-  FROM
-    `your_project_id.your_dataset_id.events_*`,
-    UNNEST(event_params) AS event_params
-  WHERE
-    _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
-    AND event_name = 'ad_impression'
-    AND event_params.key = 'ad_cost'
-  GROUP BY
-    event_date
-),
+GA4 does not store ad cost, so the cost has to come from another table, for example the Google Ads or Meta Ads export into BigQuery. The table below (`ad_costs`) is a placeholder with one row per day, source and medium. Revenue is grouped by `traffic_source`, which in the GA4 export is the source that first acquired the user (first touch), not the source of the session of the purchase. Use it as a rough view, not as a final attribution.
 
-ad_revenue AS (
+```sql
+WITH revenue AS (
   SELECT
-    DATE(TIMESTAMP_MICROS(event_timestamp)) AS event_date,
+    PARSE_DATE('%Y%m%d', event_date) AS day,
+    traffic_source.source AS source,
+    traffic_source.medium AS medium,
     SUM(ecommerce.purchase_revenue) AS total_revenue
   FROM
     `your_project_id.your_dataset_id.events_*`
@@ -210,20 +247,35 @@ ad_revenue AS (
     _TABLE_SUFFIX BETWEEN '20240101' AND '20240331'
     AND event_name = 'purchase'
   GROUP BY
-    event_date
+    day, source, medium
+),
+
+costs AS (
+  -- placeholder: day (DATE), source, medium, cost (FLOAT64)
+  SELECT
+    day, source, medium, SUM(cost) AS total_cost
+  FROM
+    `your_project_id.your_dataset_id.ad_costs`
+  WHERE
+    day BETWEEN DATE '2024-01-01' AND DATE '2024-03-31'
+  GROUP BY
+    day, source, medium
 )
 
 SELECT
-  ad_costs.event_date,
-  ad_revenue.total_revenue / ad_costs.total_cost AS roas
+  costs.day,
+  costs.source,
+  costs.medium,
+  costs.total_cost,
+  revenue.total_revenue,
+  SAFE_DIVIDE(revenue.total_revenue, costs.total_cost) AS roas
 FROM
-  ad_costs
-JOIN
-  ad_revenue
-ON
-  ad_costs.event_date = ad_revenue.event_date
+  costs
+LEFT JOIN
+  revenue
+USING (day, source, medium)
 ORDER BY
-  ad_costs.event_date
+  costs.day, costs.source, costs.medium
 ```
 
 Remember to replace `your_project_id` and `your_dataset_id` with your actual Google Cloud project ID and BigQuery dataset ID.
