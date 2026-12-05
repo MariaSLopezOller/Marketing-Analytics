@@ -16,11 +16,12 @@ This repository contains SQL queries and Python code for analyzing and visualizi
 
 ## E-commerce Funnel Analysis
 
-The following SQL query creates a daily e-commerce funnel from the GA4 export in BigQuery. It works at session level (`ga_session_id`) and is strict: a step only counts if the previous step happened earlier in the same session.
+The following SQL query creates a daily e-commerce funnel from the GA4 export in BigQuery. It counts both sessions and unique users, and it is strict: a step only counts if it happened after the previous step in the same session.
 
 ```sql
 -- E-commerce funnel analysis using GA4 data in BigQuery
--- Session level, strict order: view_item > add_to_cart > begin_checkout > purchase
+-- Steps must happen in order within the same session: view_item > add_to_cart > begin_checkout > purchase
+-- Returns both sessions and unique users, per day, plus a total row for the whole period (day is NULL)
 WITH events AS (
   SELECT
     user_pseudo_id,
@@ -36,47 +37,72 @@ WITH events AS (
 ),
 
 sessions AS (
-  -- one row per session, with the time of the first event of each step
+  -- one row per session: first product view and every time of the later steps
   SELECT
     user_pseudo_id,
     session_id,
     MIN(day) AS day,
-    MIN(IF(event_name = 'view_item',      event_timestamp, NULL)) AS t_view,
-    MIN(IF(event_name = 'add_to_cart',    event_timestamp, NULL)) AS t_cart,
-    MIN(IF(event_name = 'begin_checkout', event_timestamp, NULL)) AS t_checkout,
-    MIN(IF(event_name = 'purchase',       event_timestamp, NULL)) AS t_purchase
+    MIN(IF(event_name = 'view_item', event_timestamp, NULL)) AS t_view,
+    ARRAY_AGG(IF(event_name = 'add_to_cart',    event_timestamp, NULL) IGNORE NULLS) AS carts,
+    ARRAY_AGG(IF(event_name = 'begin_checkout', event_timestamp, NULL) IGNORE NULLS) AS checkouts,
+    ARRAY_AGG(IF(event_name = 'purchase',       event_timestamp, NULL) IGNORE NULLS) AS purchases
   FROM events
   WHERE session_id IS NOT NULL
   GROUP BY user_pseudo_id, session_id
 ),
 
-funnel AS (
-  -- a step counts only if the previous one happened before it
+step_cart AS (
+  -- first add_to_cart that happened after the view
+  SELECT *, (SELECT MIN(t) FROM UNNEST(carts) AS t WHERE t >= t_view) AS t_cart
+  FROM sessions
+),
+
+step_checkout AS (
+  SELECT *, (SELECT MIN(t) FROM UNNEST(checkouts) AS t WHERE t >= t_cart) AS t_checkout
+  FROM step_cart
+),
+
+step_purchase AS (
+  SELECT *, (SELECT MIN(t) FROM UNNEST(purchases) AS t WHERE t >= t_checkout) AS t_purchase
+  FROM step_checkout
+),
+
+totals AS (
   SELECT
     day,
-    t_view IS NOT NULL AS viewed,
-    IFNULL(t_cart >= t_view, FALSE) AS carted,
-    IFNULL(t_cart >= t_view AND t_checkout >= t_cart, FALSE) AS checked_out,
-    IFNULL(t_cart >= t_view AND t_checkout >= t_cart AND t_purchase >= t_checkout, FALSE) AS purchased
-  FROM sessions
+
+    -- sessions
+    COUNTIF(t_view     IS NOT NULL) AS sessions_view_item,
+    COUNTIF(t_cart     IS NOT NULL) AS sessions_add_to_cart,
+    COUNTIF(t_checkout IS NOT NULL) AS sessions_begin_checkout,
+    COUNTIF(t_purchase IS NOT NULL) AS sessions_purchase,
+
+    -- unique users
+    COUNT(DISTINCT IF(t_view     IS NOT NULL, user_pseudo_id, NULL)) AS users_view_item,
+    COUNT(DISTINCT IF(t_cart     IS NOT NULL, user_pseudo_id, NULL)) AS users_add_to_cart,
+    COUNT(DISTINCT IF(t_checkout IS NOT NULL, user_pseudo_id, NULL)) AS users_begin_checkout,
+    COUNT(DISTINCT IF(t_purchase IS NOT NULL, user_pseudo_id, NULL)) AS users_purchase
+  FROM step_purchase
+  GROUP BY ROLLUP (day)
 )
 
 SELECT
-  day,
-  COUNTIF(viewed)      AS sessions_view_item,
-  COUNTIF(carted)      AS sessions_add_to_cart,
-  COUNTIF(checked_out) AS sessions_begin_checkout,
-  COUNTIF(purchased)   AS sessions_purchase,
-  ROUND(SAFE_DIVIDE(COUNTIF(carted),      COUNTIF(viewed))      * 100, 2) AS view_to_cart_pct,
-  ROUND(SAFE_DIVIDE(COUNTIF(checked_out), COUNTIF(carted))      * 100, 2) AS cart_to_checkout_pct,
-  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(checked_out)) * 100, 2) AS checkout_to_purchase_pct,
-  ROUND(SAFE_DIVIDE(COUNTIF(purchased),   COUNTIF(viewed))      * 100, 2) AS overall_pct
-FROM funnel
-GROUP BY day
+  *,
+  ROUND(SAFE_DIVIDE(sessions_add_to_cart,    sessions_view_item)      * 100, 2) AS session_view_to_cart_pct,
+  ROUND(SAFE_DIVIDE(sessions_begin_checkout, sessions_add_to_cart)    * 100, 2) AS session_cart_to_checkout_pct,
+  ROUND(SAFE_DIVIDE(sessions_purchase,       sessions_begin_checkout) * 100, 2) AS session_checkout_to_purchase_pct,
+  ROUND(SAFE_DIVIDE(sessions_purchase,       sessions_view_item)      * 100, 2) AS session_overall_pct,
+  ROUND(SAFE_DIVIDE(users_add_to_cart,       users_view_item)         * 100, 2) AS user_view_to_cart_pct,
+  ROUND(SAFE_DIVIDE(users_begin_checkout,    users_add_to_cart)       * 100, 2) AS user_cart_to_checkout_pct,
+  ROUND(SAFE_DIVIDE(users_purchase,          users_begin_checkout)    * 100, 2) AS user_checkout_to_purchase_pct,
+  ROUND(SAFE_DIVIDE(users_purchase,          users_view_item)         * 100, 2) AS user_overall_pct
+FROM totals
 ORDER BY day
 ```
 
 Notes:
+- Unique users are counted per day and, in the total row, over the whole period. Daily users do not add up to the total.
+- A user counts in a step if at least one of their sessions reached it in order.
 - `page_location` is not a column of the GA4 export (it lives in `event_params`), so the product view uses the standard `view_item` event.
 - `event_date` is already a `STRING` column in the export (`YYYYMMDD`), so the date alias is called `day` to avoid a name clash.
 - Sessions without `ga_session_id` (for example some sessions without analytics consent) are excluded.
@@ -88,34 +114,25 @@ Visualize the e-commerce funnel:
 
 ```python
 import plotly.graph_objects as go
-import pandas as pd
+from plotly.subplots import make_subplots
 
-# Sample data (replace this with your actual data from BigQuery)
-data = {
-    'Stage': ['Product Views', 'Add to Cart', 'Begin Checkout', 'Purchase'],
-    'Users': [10000, 3000, 1500, 1000]
-}
+# Sample data: replace with the total row of the query (the one where day is NULL)
+stages = ['View Item', 'Add to Cart', 'Begin Checkout', 'Purchase']
+sessions = [14000, 3800, 1900, 1200]
+users = [10000, 3000, 1500, 1000]
 
-df = pd.DataFrame(data)
+fig = make_subplots(rows=1, cols=2, subplot_titles=('Sessions', 'Unique users'))
+for col, (name, values) in enumerate([('Sessions', sessions), ('Unique users', users)], start=1):
+    fig.add_trace(go.Funnel(name=name, y=stages, x=values, textinfo='value+percent initial'),
+                  row=1, col=col)
 
-fig = go.Figure(go.Funnel(
-    y = df['Stage'],
-    x = df['Users'],
-    textinfo = "value+percent initial"
-))
-
-fig.update_layout(
-    title = "E-commerce Funnel Visualization",
-    width = 800,
-    height = 500
-)
-
+fig.update_layout(title='E-commerce Funnel', width=1100, height=500, showlegend=False)
 fig.show()
 ```
 
 To use this script:
 1. Install the required libraries: `pip install plotly pandas`
-2. Replace the sample data with your actual data from BigQuery
+2. Replace the sample numbers with the total row of the query
 3. Run the script to generate an interactive funnel chart
 
 ## E-commerce Metrics
